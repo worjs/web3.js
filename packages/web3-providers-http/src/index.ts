@@ -26,7 +26,12 @@ import {
 	Web3BaseProvider,
 	Web3ProviderStatus,
 } from 'web3-types';
-import { InvalidClientError, MethodNotImplementedError, ResponseError } from 'web3-errors';
+import {
+	ConnectionTimeoutError,
+	InvalidClientError,
+	MethodNotImplementedError,
+	ResponseError,
+} from 'web3-errors';
 import { HttpProviderOptions } from './types.js';
 
 export { HttpProviderOptions } from './types.js';
@@ -65,11 +70,12 @@ export default class HttpProvider<
 		payload: Web3APIPayload<API, Method>,
 		requestOptions?: RequestInit,
 	): Promise<JsonRpcResponseWithResult<ResultType>> {
+		const { timeout } = this.httpProviderOptions ?? {};
 		const providerOptionsCombined = {
 			...this.httpProviderOptions?.providerOptions,
 			...requestOptions,
 		};
-		const response = await fetch(this.clientUrl, {
+		const fetchOptions = {
 			...providerOptionsCombined,
 			method: 'POST',
 			headers: {
@@ -77,7 +83,51 @@ export default class HttpProvider<
 				'Content-Type': 'application/json',
 			},
 			body: JSON.stringify(payload),
-		});
+		};
+
+		let response: Response;
+		let timeoutId: ReturnType<typeof setTimeout> | undefined;
+		let abortController: AbortController | undefined;
+		let abortTimeoutRequest: (() => void) | undefined;
+
+		try {
+			if (timeout !== undefined) {
+				abortController = new AbortController();
+				abortTimeoutRequest = () => abortController?.abort();
+
+				if (providerOptionsCombined.signal?.aborted) {
+					abortTimeoutRequest();
+				} else {
+					providerOptionsCombined.signal?.addEventListener('abort', abortTimeoutRequest, {
+						once: true,
+					});
+				}
+
+				response = await Promise.race([
+					fetch(this.clientUrl, {
+						...fetchOptions,
+						signal: abortController.signal,
+					}),
+					new Promise<never>((_resolve, reject) => {
+						timeoutId = setTimeout(() => {
+							abortTimeoutRequest?.();
+							reject(new ConnectionTimeoutError(timeout));
+						}, timeout);
+					}),
+				]);
+			} else {
+				response = await fetch(this.clientUrl, fetchOptions);
+			}
+		} finally {
+			if (timeoutId) {
+				clearTimeout(timeoutId);
+			}
+
+			if (abortTimeoutRequest) {
+				providerOptionsCombined.signal?.removeEventListener('abort', abortTimeoutRequest);
+			}
+		}
+
 		if (!response.ok) {
 			// eslint-disable-next-line @typescript-eslint/no-unsafe-argument
 			throw new ResponseError(await response.json(), undefined, undefined, response.status);
